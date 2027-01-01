@@ -60,11 +60,11 @@ jobs:
           Set-ItemProperty -Path $themePath -Name "AppsUseLightTheme" -Value 0 -Type DWORD -Force
           Set-ItemProperty -Path $themePath -Name "SystemUsesLightTheme" -Value 0 -Type DWORD -Force
 
-          # Temp & Prefetch Cleanup
+          # Temp Cleanup
           Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item "C:\Windows\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
 
-          # Desktop Shortcuts (NUMBERS.txt, Chrome, Edge, Firefox)
+          # Desktop Shortcuts
           $wsh = New-Object -ComObject WScript.Shell
           $targets = @(
               @{ Name = "NUMBERS.lnk"; Target = "$desktopPath\NUMBERS.txt" },
@@ -171,29 +171,75 @@ jobs:
           $anydeskPath = "$env:TEMP\AnyDesk.exe"
           Invoke-WebRequest -Uri "https://download.anydesk.com/AnyDesk.exe" -OutFile $anydeskPath
           Start-Process -FilePath $anydeskPath -ArgumentList "--install", "C:\AnyDesk", "--silent", "--create-desktop-icon" -Wait
-          Start-Sleep -Seconds 15
+          Start-Sleep -Seconds 20
           $env:ANYDESK_PASSWORD | & "C:\AnyDesk\AnyDesk.exe" --set-password
-          Start-Sleep -Seconds 5
+          Start-Sleep -Seconds 10
 
       - name: Install & Connect Tailscale
+        continue-on-error: true
         env:
           TS_AUTHKEY: ${{ secrets.AMJAD_SECRET }}
         run: |
           $installerPath = "$env:TEMP\tailscale.msi"
           Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          $msiProc = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart", "/L*v", "$env:TEMP\tailscale-install.log" -Wait -PassThru
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+          Write-Host "MSI Exit Code: $($msiProc.ExitCode)"
 
-          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TS_AUTHKEY --hostname=rdp-${{ github.run_number }} --accept-routes --timeout=60s
+          # Tailscale سروس کو Running ہونے کے لیے 2 منٹ (24x5s) دیں
+          $svcReady = $false
+          for ($s = 0; $s -lt 24; $s++) {
+              $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+              if ($svc) {
+                  if ($svc.Status -eq 'Running') {
+                      $svcReady = $true
+                      break
+                  }
+                  if ($svc.Status -eq 'Stopped') {
+                      Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+                  } elseif ($svc.Status -eq 'StartPending') {
+                      Start-Sleep -Seconds 3
+                  } else {
+                      Restart-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+                  }
+              }
+              Start-Sleep -Seconds 5
+          }
 
+          if (-not $svcReady) {
+              Write-Warning "Tailscale service still not Running. Forcing auto-start..."
+              sc.exe config Tailscale start= auto | Out-Null
+              sc.exe start Tailscale | Out-Null
+              Start-Sleep -Seconds 15
+          }
+
+          # tailscale up کے لیے 5 retries اور --timeout=120s
+          $upOk = $false
+          for ($u = 0; $u -lt 5; $u++) {
+              & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TS_AUTHKEY --hostname=rdp-${{ github.run_number }} --accept-routes --timeout=120s --reset
+              if ($LASTEXITCODE -eq 0) {
+                  $upOk = $true
+                  break
+              }
+              Write-Host "tailscale up attempt $($u + 1) failed, retrying in 10s..."
+              Start-Sleep -Seconds 10
+          }
+
+          # Tailscale IPv4 لینے کے لیے 2.5 منٹ (30x5s) انتظار کریں
           $tsIP = $null
-          for ($r = 0; $r -lt 20 -and -not $tsIP; $r++) {
+          for ($r = 0; $r -lt 30 -and -not $tsIP; $r++) {
               $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null | Select-Object -First 1)
               if ($tsIP) { $tsIP = $tsIP.Trim() } else { Start-Sleep -Seconds 5 }
           }
-          if (-not $tsIP) { Write-Error "Tailscale IP not assigned."; exit 1 }
-          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+          if ($tsIP) {
+              "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+              Write-Host "Tailscale Connected! IP: $tsIP"
+          } else {
+              "TAILSCALE_IP=FAILED_CHECK_LOGS" >> $env:GITHUB_ENV
+              Write-Warning "Tailscale IP not assigned. Status:"
+              & "$env:ProgramFiles\Tailscale\tailscale.exe" status 2>&1
+          }
 
       - name: Show Connection Info, Notify & Keep Alive
         shell: pwsh
@@ -217,18 +263,24 @@ jobs:
               }
           }
 
+          # 1) Tailscale IP fallback (مزید 1.5 منٹ انتظار اگر پہلی بار خالی ہو)
           $tsIP = $env:TAILSCALE_IP
-          if (-not $tsIP -and (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
-              for ($i = 0; $i -lt 10 -and -not $tsIP; $i++) {
-                  $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null | Select-Object -First 1)
-                  if ($tsIP) { $tsIP = $tsIP.Trim() } else { Start-Sleep -Seconds 3 }
+          if ((-not $tsIP -or $tsIP -eq "FAILED_CHECK_LOGS") -and (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+              for ($i = 0; $i -lt 18; $i++) {
+                  $tryIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null | Select-Object -First 1)
+                  if ($tryIP) {
+                      $tsIP = $tryIP.Trim()
+                      break
+                  }
+                  Start-Sleep -Seconds 5
               }
           }
 
+          # 2) AnyDesk ID حاصل کرنے کے لیے 3 منٹ (36x5s) انتظار کریں
           $anydeskId = ""
           if ($env:INSTALL_ANYDESK -eq "true" -and (Test-Path "C:\AnyDesk\AnyDesk.exe")) {
               Start-Service -Name AnyDesk -ErrorAction SilentlyContinue
-              for ($k = 0; $k -lt 12; $k++) {
+              for ($k = 0; $k -lt 36; $k++) {
                   $rawId = (& "C:\AnyDesk\AnyDesk.exe" --get-id 2>$null | Out-String).Trim()
                   if ($rawId -match '^\d{6,}$') {
                       $anydeskId = $rawId
