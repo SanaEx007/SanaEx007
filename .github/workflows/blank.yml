@@ -1,36 +1,277 @@
-# This is a basic workflow to help you get started with Actions
+name: RDP (Tailscale)
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      install_anydesk:
+        description: "Install AnyDesk and print ID?"
+        type: boolean
+        default: false
+      install_powertoys:
+        description: "Install Microsoft PowerToys (Pin on Top & shortcuts)?"
+        type: boolean
+        default: true
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
-    runs-on: ubuntu-latest
+  windows-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Configure RDP & Firewall (NLA Enabled)
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Set RDP User Password
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if (-not $env:RDP_PASSWORD) { Write-Error "Missing RDP_PASSWORD secret."; exit 1 }
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $securePass
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "runneradmin" -ErrorAction SilentlyContinue
+
+      - name: Create NUMBERS.txt, Anti-Sleep & Windows Cleanup
+        run: |
+          powercfg -change -monitor-timeout-ac 0
+          powercfg -change -standby-timeout-ac 0
+          powercfg -h off
+
+          $desktopPath = "C:\Users\Public\Desktop"
+          if (-not (Test-Path $desktopPath)) { New-Item -Path $desktopPath -ItemType Directory -Force | Out-Null }
+          New-Item -Path "$desktopPath\NUMBERS.txt" -ItemType File -Force | Out-Null
+
+          # Windows Animations بند (Low Latency)
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name "UserPreferencesMask" -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00)) -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Desktop\WindowMetrics' -Name "MinAnimate" -Value "0" -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name "VisualFXSetting" -Value 2 -ErrorAction SilentlyContinue
+
+          # Dark Mode (Apps + System)
+          $themePath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          New-Item -Path $themePath -Force | Out-Null
+          Set-ItemProperty -Path $themePath -Name "AppsUseLightTheme" -Value 0 -Type DWORD -Force
+          Set-ItemProperty -Path $themePath -Name "SystemUsesLightTheme" -Value 0 -Type DWORD -Force
+
+          # Temp & Prefetch Cleanup
+          Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\Windows\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Desktop Shortcuts (NUMBERS.txt, Chrome, Edge, Firefox)
+          $wsh = New-Object -ComObject WScript.Shell
+          $targets = @(
+              @{ Name = "NUMBERS.lnk"; Target = "$desktopPath\NUMBERS.txt" },
+              @{ Name = "Google Chrome.lnk"; Target = "C:\Program Files\Google\Chrome\Application\chrome.exe" },
+              @{ Name = "Microsoft Edge.lnk"; Target = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" },
+              @{ Name = "Mozilla Firefox.lnk"; Target = "C:\Program Files\Mozilla Firefox\firefox.exe" }
+          )
+          foreach ($t in $targets) {
+              if (Test-Path $t.Target) {
+                  $sc = $wsh.CreateShortcut("$desktopPath\$($t.Name)")
+                  $sc.TargetPath = $t.Target
+                  $sc.Save()
+              }
+          }
+
+      - name: Install Browser Extensions & Policies
+        run: |
+          $chromePath = "HKLM:\SOFTWARE\Policies\Google\Chrome"
+          New-Item -Path $chromePath -Force | Out-Null
+          New-ItemProperty -Path $chromePath -Name "DefaultGeolocationSetting" -Value 2 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $chromePath -Name "PasswordManagerEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+
+          $passBlockPath = "$chromePath\PasswordManagerBlocklist"
+          New-Item -Path $passBlockPath -Force | Out-Null
+          New-ItemProperty -Path $passBlockPath -Name "1" -Value "instarem.com" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $passBlockPath -Name "2" -Value "*.instarem.com" -PropertyType String -Force | Out-Null
+
+          $extensionPath = "$chromePath\ExtensionInstallForcelist"
+          New-Item -Path $extensionPath -Force | Out-Null
+          New-ItemProperty -Path $extensionPath -Name "1" -Value "lfkgcfakbpblpflbjanpoaipofoodnen;https://clients2.google.com/service/update2/crx" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $extensionPath -Name "2" -Value "majdfhpaihoncoakbjgbdhglocklcgno;https://clients2.google.com/service/update2/crx" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $extensionPath -Name "3" -Value "eppiocemhmnlbhjplcgkofciiegomcon;https://clients2.google.com/service/update2/crx" -PropertyType String -Force | Out-Null
+
+          $edgePath = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist"
+          New-Item -Path $edgePath -Force | Out-Null
+          New-ItemProperty -Path $edgePath -Name "1" -Value "pciakllldcajllepkbbihkmfkikheffb;https://edge.microsoft.com/extensionwebstorebase/v1/crx" -PropertyType String -Force | Out-Null
+          New-ItemProperty -Path $edgePath -Name "2" -Value "gmgoamodcdcjnbaobigkjelfplakmdhh;https://edge.microsoft.com/extensionwebstorebase/v1/crx" -PropertyType String -Force | Out-Null
+
+      - name: Install PowerToys (Optional)
+        if: ${{ inputs.install_powertoys }}
+        shell: pwsh
+        run: |
+          winget install --id Microsoft.PowerToys --silent --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Null
+          $ptExe = "C:\Program Files\PowerToys\PowerToys.exe"
+          if (Test-Path $ptExe) {
+              $wsh = New-Object -ComObject WScript.Shell
+              $sc = $wsh.CreateShortcut("C:\Users\Public\Desktop\PowerToys.lnk")
+              $sc.TargetPath = $ptExe
+              $sc.Save()
+              Start-Process -FilePath $ptExe -ErrorAction SilentlyContinue
+          }
+
+      - name: Install Macro Recorder & Move gg in.mcr
+        shell: pwsh
+        env:
+          MACRO_SERIAL: ${{ secrets.MACRO_SERIAL }}
+        run: |
+          $desktopPath = "C:\Users\Public\Desktop"
+          $rarPath = "$desktopPath\ahmad.rar"
+          $extractPath = "$desktopPath\ahmad_extracted"
+          $directUrl = "https://drive.usercontent.google.com/download?id=1ADfqyxHUGgvlrgPJQA1weJ7pRiTM47wm&export=download&authuser=0"
+
+          Invoke-WebRequest -Uri $directUrl -OutFile $rarPath
+          if (Test-Path $rarPath) { & "C:\Program Files\7-Zip\7z.exe" x $rarPath -o"$extractPath" -y }
+
+          $installerPath = "$extractPath\MacroRecorderSetup.exe"
+          if (Test-Path $installerPath) {
+              Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          }
+
+          $regPath = "HKCU:\SOFTWARE\Jitbit\Macro Recorder"
+          New-Item -Path $regPath -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "Email" -Value "1" -PropertyType String -Force | Out-Null
+          if ($env:MACRO_SERIAL) {
+              New-ItemProperty -Path $regPath -Name "Code" -Value $env:MACRO_SERIAL -PropertyType String -Force | Out-Null
+          }
+          New-ItemProperty -Path $regPath -Name "AbortPlayKey" -Value 113 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "AbortPlayKeyMod" -Value 0 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "PausePlayKey" -Value 112 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "PausePlayKeyMod" -Value 0 -PropertyType DWORD -Force | Out-Null
+          New-ItemProperty -Path $regPath -Name "NumberOfPlaybacks" -Value 0 -PropertyType DWORD -Force | Out-Null
+
+          $targetFile = "$extractPath\gg in.mcr"
+          if (Test-Path $targetFile) {
+              Move-Item -Path $targetFile -Destination $desktopPath -Force
+          }
+
+          $exePath = "C:\Program Files (x86)\MacroRecorder\MacroRecorder.exe"
+          if (-not (Test-Path $exePath)) { $exePath = "C:\Program Files\MacroRecorder\MacroRecorder.exe" }
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\.mcr" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\.mcr" -Name "(Default)" -Value "MacroRecorderFile" -Force
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\DefaultIcon" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\DefaultIcon" -Name "(Default)" -Value "`"$exePath`",0" -Force
+          New-Item -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\shell\open\command" -Force | Out-Null
+          Set-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\MacroRecorderFile\shell\open\command" -Name "(Default)" -Value "`"$exePath`" `"%1`"" -Force
+
+      - name: Install AnyDesk (Optional)
+        if: ${{ inputs.install_anydesk }}
+        shell: pwsh
+        env:
+          ANYDESK_PASSWORD: ${{ secrets.ANYDESK_PASSWORD }}
+        run: |
+          if (-not $env:ANYDESK_PASSWORD) { Write-Error "Missing ANYDESK_PASSWORD secret."; exit 1 }
+          $anydeskPath = "$env:TEMP\AnyDesk.exe"
+          Invoke-WebRequest -Uri "https://download.anydesk.com/AnyDesk.exe" -OutFile $anydeskPath
+          Start-Process -FilePath $anydeskPath -ArgumentList "--install", "C:\AnyDesk", "--silent", "--create-desktop-icon" -Wait
+          Start-Sleep -Seconds 15
+          $env:ANYDESK_PASSWORD | & "C:\AnyDesk\AnyDesk.exe" --set-password
+          Start-Sleep -Seconds 5
+
+      - name: Install & Connect Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.AMJAD_SECRET }}
+        run: |
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TS_AUTHKEY --hostname=rdp-${{ github.run_number }} --accept-routes --timeout=60s
+
+          $tsIP = $null
+          for ($r = 0; $r -lt 20 -and -not $tsIP; $r++) {
+              $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null | Select-Object -First 1)
+              if ($tsIP) { $tsIP = $tsIP.Trim() } else { Start-Sleep -Seconds 5 }
+          }
+          if (-not $tsIP) { Write-Error "Tailscale IP not assigned."; exit 1 }
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Show Connection Info, Notify & Keep Alive
+        shell: pwsh
+        env:
+          INSTALL_ANYDESK: ${{ inputs.install_anydesk }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          function Send-Alerts([string]$Title, [string]$Body) {
+              if ($env:DISCORD_WEBHOOK_URL) {
+                  $mention = if ($env:DISCORD_USER_ID) { "<@$($env:DISCORD_USER_ID)> " } else { "" }
+                  $payload = @{ content = "$mention**$Title**`n$Body" } | ConvertTo-Json -Depth 3
+                  Invoke-RestMethod -Uri $env:DISCORD_WEBHOOK_URL -Method Post -ContentType "application/json" -Body $payload -ErrorAction SilentlyContinue | Out-Null
+              }
+              if ($env:TELEGRAM_BOT_TOKEN -and $env:TELEGRAM_CHAT_ID) {
+                  $tgUrl = "https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage"
+                  $tgBody = @{ chat_id = $env:TELEGRAM_CHAT_ID; text = "$Title`n$Body" }
+                  Invoke-RestMethod -Uri $tgUrl -Method Post -Body $tgBody -ErrorAction SilentlyContinue | Out-Null
+              }
+          }
+
+          $tsIP = $env:TAILSCALE_IP
+          if (-not $tsIP -and (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+              for ($i = 0; $i -lt 10 -and -not $tsIP; $i++) {
+                  $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null | Select-Object -First 1)
+                  if ($tsIP) { $tsIP = $tsIP.Trim() } else { Start-Sleep -Seconds 3 }
+              }
+          }
+
+          $anydeskId = ""
+          if ($env:INSTALL_ANYDESK -eq "true" -and (Test-Path "C:\AnyDesk\AnyDesk.exe")) {
+              Start-Service -Name AnyDesk -ErrorAction SilentlyContinue
+              for ($k = 0; $k -lt 12; $k++) {
+                  $rawId = (& "C:\AnyDesk\AnyDesk.exe" --get-id 2>$null | Out-String).Trim()
+                  if ($rawId -match '^\d{6,}$') {
+                      $anydeskId = $rawId
+                      break
+                  }
+                  Start-Sleep -Seconds 5
+              }
+          }
+
+          $startTime = Get-Date
+          $endTime = $startTime.AddMinutes(350)
+          $infoLines = @(
+              "RDP IP: $tsIP"
+              "User: runneradmin"
+              "Run: #${{ github.run_number }}"
+              "Ends ~: $($endTime.ToString('HH:mm'))"
+          )
+          if ($env:INSTALL_ANYDESK -eq "true") {
+              $infoLines += "AnyDesk ID: $(if ($anydeskId) { $anydeskId } else { 'NOT_READY_YET' })"
+          }
+          $infoText = $infoLines -join "`n"
+
+          @(
+              "### RDP Connection Info"
+              "- **RDP Address:** ``$tsIP``"
+              "- **RDP Username:** ``runneradmin``"
+              "- **AnyDesk ID:** ``$(if ($anydeskId) { $anydeskId } else { 'N/A' })``"
+          ) -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          Write-Host "=== CONNECTION INFO ==="
+          Write-Host $infoText
+          Write-Host "======================="
+
+          Send-Alerts "RDP Ready" $infoText
+
+          $warned = $false
+          for ($i = 0; $i -lt 70; $i++) {
+              $minsLeft = (70 - $i) * 5
+              if (-not $warned -and $minsLeft -le 15) {
+                  $warned = $true
+                  Send-Alerts "RDP Ending Soon" "تقریباً $minsLeft منٹ باقی ہیں ($tsIP)۔ اپنا کام سیو کر لیں۔"
+              }
+              [Console]::Out.WriteLine("[$(Get-Date)] Session Active | Left ~${minsLeft}m | RDP: $tsIP | AnyDesk: $anydeskId")
+              [Console]::Out.Flush()
+              Start-Sleep -Seconds 300
+          }
